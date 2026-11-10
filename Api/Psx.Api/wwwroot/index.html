@@ -887,7 +887,7 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
           <div class="form-group full" id="piContractRow" style="font-size:11px;color:var(--txt3)"></div>
           <div class="form-group">
             <label class="form-label">Symbol (PSX Ticker)</label>
-            <input type="text" id="piSymbol" class="form-input mono" list="symbolList" oninput="this.value=this.value.toUpperCase()">
+            <input type="text" id="piSymbol" class="form-input mono" list="symbolList" oninput="this.value=this.value.toUpperCase();updatePiCgtSuggestion()">
           </div>
           <div class="form-group">
             <label class="form-label">Sector</label>
@@ -921,11 +921,11 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
           </div>
           <div class="form-group">
             <label class="form-label">Shares</label>
-            <input type="number" id="piShares" class="form-input mono" step="0.01">
+            <input type="number" id="piShares" class="form-input mono" step="0.01" oninput="updatePiCgtSuggestion()">
           </div>
           <div class="form-group">
             <label class="form-label">Price Per Share (PKR)</label>
-            <input type="number" id="piPrice" class="form-input mono" step="0.01">
+            <input type="number" id="piPrice" class="form-input mono" step="0.01" oninput="updatePiCgtSuggestion()">
           </div>
           <div class="form-group">
             <label class="form-label">Commission (PKR)</label>
@@ -935,6 +935,11 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
             <label class="form-label">NCCPL Charge (PKR)</label>
             <input type="number" id="piNccplCharge" class="form-input mono" step="0.01">
             <span class="form-error" id="piNccplHint" style="color:var(--txt3)"></span>
+          </div>
+          <div class="form-group" id="piCgtGroup" style="display:none">
+            <label class="form-label">CGT withheld (PKR)</label>
+            <input type="number" id="piCgtAmount" class="form-input mono" step="0.01" min="0">
+            <span class="form-error" id="piCgtHint" style="color:var(--txt3)"></span>
           </div>
           <div class="form-group">
             <label class="form-label">Date</label>
@@ -1064,7 +1069,7 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
         </div>
         <div class="form-group" id="cfSymbolGroup" style="display:none">
           <label class="form-label">Script (PSX Ticker)</label>
-          <input type="text" id="cfSymbol" class="form-input mono" list="symbolList" placeholder="e.g. OGDC" oninput="this.value=this.value.toUpperCase()">
+          <input type="text" id="cfSymbol" class="form-input mono" list="symbolList" placeholder="e.g. OGDC" oninput="this.value=this.value.toUpperCase();updatePiCgtSuggestion()">
           <span class="form-error" id="errCfSymbol"></span>
         </div>
         <div class="form-group" id="cfAmountGroup">
@@ -1714,7 +1719,7 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
         </div>
         <div class="form-group">
           <label class="form-label">Symbol (PSX Ticker)</label>
-          <input type="text" id="fSymbol" class="form-input mono" list="symbolList" placeholder="e.g. ENGRO" oninput="this.value=this.value.toUpperCase()">
+          <input type="text" id="fSymbol" class="form-input mono" list="symbolList" placeholder="e.g. ENGRO" oninput="this.value=this.value.toUpperCase();updatePiCgtSuggestion()">
           <datalist id="symbolList"></datalist>
           <span class="form-error" id="errSymbol"></span>
         </div>
@@ -6993,9 +6998,35 @@ function renderPdfImportStep() {
     ? `Suggested at ${rate}% — not on the memo, verify against your CDC ledger`
     : 'Set a rate in Settings to auto-suggest this';
 
+  updatePiCgtSuggestion();
+
   document.getElementById('piPrevBtn').disabled = pdfImportIndex === 0;
 
   if (c.matchConfidence === 'none') document.getElementById('piSymbol').focus();
+}
+
+// CGT only applies to a sell. The broker's trade-confirmation memo never shows it (it is withheld
+// separately and appears later on the CDC ledger), so a sell imported from a PDF used to be saved with
+// no CGT at all and the cash balance ran high. Suggest it exactly like Add Transaction does (gain vs
+// the current average cost x the CGT rate) as an editable starting value; the field stays hidden for buys.
+function updatePiCgtSuggestion() {
+  const c = pdfImportCandidates[pdfImportIndex];
+  const group = document.getElementById('piCgtGroup');
+  if (!c || !group) return;
+  if (c.type !== 'sell') { group.style.display = 'none'; document.getElementById('piCgtAmount').value = ''; return; }
+  group.style.display = '';
+  const sym = (document.getElementById('piSymbol').value || '').trim().toUpperCase();
+  const shares = parseFloat(document.getElementById('piShares').value);
+  const price = parseFloat(document.getElementById('piPrice').value);
+  const holding = sym ? computeHoldings()[sym] : null;
+  const hint = document.getElementById('piCgtHint');
+  if (!holding || !shares || !price) { hint.textContent = 'Enter symbol, shares and price for a CGT suggestion'; return; }
+  const gain = shares * (price - holding.avgCost);
+  const rate = state.settings.cgtRatePct || 0;
+  document.getElementById('piCgtAmount').value = (Math.max(0, gain) * (rate / 100)).toFixed(2);
+  hint.textContent = gain > 0
+    ? `Gain: PKR ${fPKR(gain)} \u00d7 ${rate}% \u2014 not on the memo, verify against your CDC ledger`
+    : `No gain vs avg cost PKR ${fPKR(holding.avgCost)} \u2014 CGT normally 0`;
 }
 
 function pdfImportPrevious() {
@@ -7049,7 +7080,8 @@ async function pdfImportConfirm() {
     return;
   }
 
-  const ok = await addTransaction({ type, symbol, sector, shares, price, commission, nccplCharge, date, notes });
+  const cgtAmount = type === 'sell' ? (parseFloat(document.getElementById('piCgtAmount').value) || 0) : 0;
+  const ok = await addTransaction({ type, symbol, sector, shares, price, commission, nccplCharge, cgtAmount, date, notes });
   if (!ok) return; // addTransaction already toasted the error - stay on this row
 
   pdfImportActedOn.add(pdfImportIndex);
