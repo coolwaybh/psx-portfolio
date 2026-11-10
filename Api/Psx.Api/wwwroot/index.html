@@ -1143,7 +1143,7 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
 <div class="modal-backdrop" id="editChargesBackdrop" onclick="if(event.target===this) closeEditChargesModal()">
   <div class="modal">
     <div class="modal-hd">
-      <div class="modal-title">Edit Commission / NCCPL Charge</div>
+      <div class="modal-title">Edit Commission / NCCPL Charge / CGT</div>
       <button class="btn btn-icon btn-sm" onclick="closeEditChargesModal()">✕</button>
     </div>
     <div class="modal-body">
@@ -1156,6 +1156,11 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
         <div class="form-group">
           <label class="form-label">NCCPL Charge (PKR)</label>
           <input type="number" id="ecNccplCharge" class="form-input mono" placeholder="0.00" min="0" step="0.01" oninput="updateEditChargesPreview()">
+        </div>
+        <div class="form-group full" id="ecCgtGroup" style="display:none">
+          <label class="form-label">CGT withheld (PKR)</label>
+          <input type="number" id="ecCgtAmount" class="form-input mono" placeholder="0.00" min="0" step="0.01" oninput="updateEditChargesPreview()">
+          <span class="form-error" id="ecCgtHint" style="color:var(--txt3)"></span>
         </div>
         <div class="form-group full">
           <label class="form-label">Notes (optional)</label>
@@ -7187,8 +7192,42 @@ function openEditChargesModal(id) {
   document.getElementById('ecCommission').value = tx.commission.toFixed(2);
   document.getElementById('ecNccplCharge').value = tx.nccplCharge.toFixed(2);
   document.getElementById('ecNotes').value = tx.notes || '';
+
+  // CGT applies to a sell's linked cash entry. Show the saved amount; if none, suggest the gain against the
+  // average cost held just before this sale x the CGT rate (editable - verify against the CDC ledger).
+  const cgtGroup = document.getElementById('ecCgtGroup');
+  const linked = state.cash.entries.find(c => c.ledgerEntryId === id);
+  if (tx.type === 'sell' && linked) {
+    cgtGroup.style.display = '';
+    const saved = linked.cgtAmount || 0;
+    const sug = suggestedCgtForSell(tx);
+    document.getElementById('ecCgtAmount').value = saved > 0 ? saved.toFixed(2) : (sug != null ? sug.toFixed(2) : '');
+    document.getElementById('ecCgtHint').textContent = saved > 0
+      ? 'Saved amount - change it to match your CDC ledger'
+      : (sug != null ? `Suggested: gain vs average cost \u00d7 ${state.settings.cgtRatePct}% - verify against your CDC ledger` : '');
+  } else {
+    cgtGroup.style.display = 'none';
+    document.getElementById('ecCgtAmount').value = '';
+  }
   updateEditChargesPreview();
   document.getElementById('editChargesBackdrop').classList.add('open');
+}
+
+// Average cost held just before this sell (weighted average, charges per the Settings toggle) replayed from
+// the ledger up to - but not including - the sale itself; returns gain x CGT rate, or null if it can't be worked out.
+function suggestedCgtForSell(sellTx) {
+  const sorted = [...state.transactions].sort((a,b) => new Date(a.date)-new Date(b.date) || a.id-b.id);
+  let shares = 0, cost = 0;
+  for (const t of sorted) {
+    if (t.id === sellTx.id) break;
+    if (t.symbol !== sellTx.symbol) continue;
+    if (t.type === 'split') { shares *= t.splitRatioTo / t.splitRatioFrom; continue; }
+    if (t.type === 'buy') { cost += t.shares * t.price + chargesFor(t); shares += t.shares; }
+    else if (shares > 0) { const avg = cost / shares; cost = Math.max(0, cost - avg * t.shares); shares -= t.shares; }
+  }
+  if (shares <= 0) return null;
+  const gain = sellTx.shares * (sellTx.price - cost / shares);
+  return Math.max(0, gain) * ((state.settings.cgtRatePct || 0) / 100);
 }
 
 function closeEditChargesModal() {
@@ -7205,8 +7244,10 @@ function updateEditChargesPreview() {
   const comm = parseFloat(document.getElementById('ecCommission').value) || 0;
   const nccpl = parseFloat(document.getElementById('ecNccplCharge').value) || 0;
   const total = tx.shares * tx.price;
-  const cashAmount = tx.type === 'buy' ? total + comm + nccpl : total - comm - nccpl;
-  el.textContent = `PKR ${fPKR(cashAmount)}${tx.type === 'sell' ? ' (before any CGT withheld)' : ''}`;
+  const cgt = tx.type === 'sell' ? (parseFloat(document.getElementById('ecCgtAmount').value) || 0) : 0;
+  const hasCgtField = document.getElementById('ecCgtGroup').style.display !== 'none';
+  const cashAmount = tx.type === 'buy' ? total + comm + nccpl : total - comm - nccpl - cgt;
+  el.textContent = `PKR ${fPKR(cashAmount)}${tx.type === 'sell' && !hasCgtField ? ' (before any CGT withheld)' : ''}`;
 }
 
 async function submitEditCharges() {
@@ -7215,13 +7256,16 @@ async function submitEditCharges() {
   const commission = parseFloat(document.getElementById('ecCommission').value) || 0;
   const nccplCharge = parseFloat(document.getElementById('ecNccplCharge').value) || 0;
   const notes = document.getElementById('ecNotes').value;
+  const cgtShown = document.getElementById('ecCgtGroup').style.display !== 'none';
+  const body = { commission, nccplCharge, notes };
+  if (cgtShown) body.cgtAmount = parseFloat(document.getElementById('ecCgtAmount').value) || 0;
 
   try {
     const res = await fetch(`/api/ledger/${id}/charges`, {
       method: 'PUT',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ commission, nccplCharge, notes })
+      body: JSON.stringify(body)
     });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

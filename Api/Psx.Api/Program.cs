@@ -312,7 +312,7 @@ ledger.MapPut("/{id:int}/charges", async (int id, LedgerChargesUpdateRequest req
     if (entry is null || entry.UserId != userId) return Results.NotFound();
     if (entry.Type == TxType.Split)
         return Results.BadRequest(new { error = "A split has no charges to edit." });
-    if (req.Commission < 0 || req.NccplCharge < 0)
+    if (req.Commission < 0 || req.NccplCharge < 0 || (req.CgtAmount ?? 0) < 0)
         return Results.BadRequest(new { error = "Charges cannot be negative." });
     if ((req.Notes?.Length ?? 0) > 1000)
         return Results.BadRequest(new { error = "Notes must be 1000 characters or fewer." });
@@ -322,6 +322,11 @@ ledger.MapPut("/{id:int}/charges", async (int id, LedgerChargesUpdateRequest req
     entry.Notes = req.Notes;
 
     var linkedCash = await db.CashEntries.FirstOrDefaultAsync(c => c.LedgerEntryId == id && c.UserId == userId);
+    // CGT can only be set on a sell's own cash entry, and only when the caller sends it (null = leave as is).
+    // Needed for sells imported from a contract-note PDF: the memo never shows CGT, so those were saved
+    // without it and there was no way to add it afterwards short of deleting and re-adding the trade.
+    if (linkedCash is not null && entry.Type == TxType.Sell && req.CgtAmount is decimal newCgt)
+        linkedCash.CgtAmount = newCgt > 0 ? newCgt : null;
     if (linkedCash is not null)
     {
         var total = entry.Shares * entry.Price;
@@ -1617,7 +1622,7 @@ record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
 record AdminResetPasswordRequest(string? NewPassword);
 record LedgerCreateRequest(string Type, string Symbol, string? Sector, decimal Shares, decimal Price, decimal Commission, string Date, string? Notes, bool SkipCashEntry = false, decimal? SplitRatioTo = null, decimal? SplitRatioFrom = null, decimal CgtAmount = 0, decimal NccplCharge = 0);
 record ImportRequest(List<LedgerCreateRequest> Transactions);
-record LedgerChargesUpdateRequest(decimal Commission, decimal NccplCharge, string? Notes);
+record LedgerChargesUpdateRequest(decimal Commission, decimal NccplCharge, string? Notes, decimal? CgtAmount = null);
 record SettingsDto(string CostMethod, bool IncludeCommission, Dictionary<string, decimal> ManualPrices, decimal DividendTaxRatePct, string? OwnerName, decimal CgtRatePct = 15m, decimal NccplChargeRatePct = 0.007m)
 {
     public static SettingsDto From(UserSettings s) => new(
