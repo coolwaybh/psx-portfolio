@@ -591,16 +591,13 @@ prices.MapGet("/day-range", (PsxDayRangeCache cache) =>
     return Results.Ok(result);
 });
 
-// Total market-wide shares/value traded today - not on dps.psx.com.pk (neither
-// /indices nor /market-watch expose an aggregate, only per-index/per-symbol rows), but
-// the main www.psx.com.pk homepage's "Market Highlights" widget has it in a small
-// <table id="activity"> with stable td ids (confirmed against the live page 2026-09-23):
-// id="volume" -> total shares traded, id="value" -> total PKR value traded. (PSX's own
-// markup reuses id="volume" a second time, by mistake, for the "Previous Close" row -
-// harmless here since a regex Match takes the first occurrence, same document order as
-// the real Volume row.) Parsed server-side with a small regex rather than pulling in an
-// HTML parser package for three numbers, and cached briefly so the 15s client poll
-// doesn't hit PSX's homepage that often.
+// Total market-wide shares/value traded today. Source: the "Regular" tile of the Markets box on the
+// dps.psx.com.pk homepage (data-key="REG": State / Trades / Volume / Value for the whole main-board
+// ready market), the figure normally quoted as market volume. NOT the www.psx.com.pk "Market Highlights"
+// box this endpoint used before 2026-11-10: that box is the KSE-100 index summary, so its Volume/Value
+// were KSE-100-only (436M shares / PKR 40.1B on a day the market traded 969M / PKR 50.6B). Fetched with
+// the shared fetch-and-fallback helper (PSX's edge sometimes rejects direct HTML scrapes from this host),
+// parsed with a small regex and cached briefly so the 15s client poll doesn't hit PSX that often.
 prices.MapGet("/market-summary", async (IHttpClientFactory httpFactory, IMemoryCache cache) =>
 {
     const string cacheKey = "market-summary";
@@ -609,14 +606,13 @@ prices.MapGet("/market-summary", async (IHttpClientFactory httpFactory, IMemoryC
 
     var client = httpFactory.CreateClient();
     client.Timeout = TimeSpan.FromSeconds(20);
-    var html = await PsxHtmlFetcher.FetchUrlAsync(client, "https://www.psx.com.pk");
+    var html = await PsxHtmlFetcher.FetchAsync(client, "");
     if (html is null) return Results.StatusCode(StatusCodes.Status502BadGateway);
 
-    var volume = ExtractPsxStatValue(html, "volume");
-    var value = ExtractPsxStatValue(html, "value");
-    if (volume is null) return Results.StatusCode(StatusCodes.Status502BadGateway);
+    var parsed = ExtractRegularMarketTotals(html);
+    if (parsed is null) return Results.StatusCode(StatusCodes.Status502BadGateway);
 
-    var result = new MarketSummaryDto(volume.Value, value);
+    var result = new MarketSummaryDto(parsed.Value.Volume, parsed.Value.Value);
     cache.Set(cacheKey, result, TimeSpan.FromSeconds(20));
     return Results.Ok(result);
 });
@@ -1366,10 +1362,18 @@ admin.MapPost("/users/{id:int}/reset-password", async (int id, AdminResetPasswor
 
 app.Run();
 
-static long? ExtractPsxStatValue(string html, string tdId)
+// Volume and value from the first Markets tile with data-key="REG" (Regular market) on the dps homepage.
+static (long Volume, long? Value)? ExtractRegularMarketTotals(string html)
 {
-    var m = Regex.Match(html, $@"id=""{tdId}""[^>]*>\s*([\d,]+)");
-    return m.Success && long.TryParse(m.Groups[1].Value.Replace(",", ""), out var v) ? v : null;
+    var m = Regex.Match(html,
+        @"data-key=""REG"".*?label"">Volume</div><div>([\d,]+)</div>(?:.*?label"">Value</div><div>([\d,]+(?:\.\d+)?)</div>)?",
+        RegexOptions.Singleline);
+    if (!m.Success || !long.TryParse(m.Groups[1].Value.Replace(",", ""), out var volume) || volume <= 0) return null;
+    long? value = null;
+    if (m.Groups[2].Success && decimal.TryParse(m.Groups[2].Value.Replace(",", ""),
+            System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture, out var v))
+        value = (long)Math.Round(v);
+    return (volume, value);
 }
 
 static bool IsValidUsername(string s) => Regex.IsMatch(s, @"^[A-Za-z0-9_\-]+$");
