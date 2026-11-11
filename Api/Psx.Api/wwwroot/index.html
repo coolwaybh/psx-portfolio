@@ -1180,6 +1180,50 @@ tr.asOfAddRow td{border-top:1px dashed var(--border)}
   </div>
 </div>
 
+<!-- ── EDIT DIVIDEND MODAL (PUT /api/cash/{id}) ────────────────── -->
+<div class="modal-backdrop" id="editDividendBackdrop" onclick="if(event.target===this) closeEditDividendModal()">
+  <div class="modal">
+    <div class="modal-hd">
+      <div class="modal-title">Edit Dividend</div>
+      <button class="btn btn-icon btn-sm" onclick="closeEditDividendModal()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-grid">
+        <div class="form-group">
+          <label class="form-label">Symbol</label>
+          <input type="text" id="edSymbol" class="form-input mono" oninput="this.value=this.value.toUpperCase()">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Date</label>
+          <input type="date" id="edDate" class="form-input">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Gross dividend (PKR)</label>
+          <input type="number" id="edGross" class="form-input mono" min="0" step="0.01" oninput="updateEditDividendPreview()">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Tax rate (%)</label>
+          <input type="number" id="edRate" class="form-input mono" min="0" max="100" step="0.01" oninput="updateEditDividendPreview()">
+        </div>
+        <div class="form-group full">
+          <label class="form-label">Notes (optional)</label>
+          <input type="text" id="edNotes" class="form-input">
+        </div>
+        <div class="form-group full">
+          <div style="background:var(--elevated);border:1px solid var(--border);border-radius:var(--r);padding:8px 12px;font-size:12px;color:var(--txt2)">
+            Net dividend: <span id="edNetPreview" class="mono" style="font-weight:700;color:var(--txt)">—</span>
+            <span id="edNetNote" style="color:var(--txt3)"></span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="modal-ft">
+      <button class="btn" onclick="closeEditDividendModal()">Cancel</button>
+      <button class="btn btn-primary" onclick="submitEditDividend()">Save Dividend</button>
+    </div>
+  </div>
+</div>
+
 <!-- ── SYMBOL DETAIL MODAL ────────────────────────────────────── -->
 <div class="modal-backdrop" id="symbolDetailBackdrop" onclick="if(event.target===this) closeSymbolDetailModal()">
   <div class="modal">
@@ -6150,6 +6194,7 @@ function renderTransactionLog() {
         <td class="val-pos">+${fPKR0(tx.amount)}</td>
         <td style="color:var(--txt3);font-size:11px;text-align:left;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(tx.notes)||'—'}</td>
         <td style="text-align:center">
+          <button class="btn btn-sm" title="Edit dividend" onclick="openEditDividendModal('${tx.id}')">✎</button>
           <button class="btn btn-sm btn-danger" onclick="deleteCashEntry('${tx.id}')">✕</button>
         </td>
       </tr>`;
@@ -6626,7 +6671,7 @@ function renderCashLedger() {
     <td style="font-family:var(--mono)">${fPKR(c.runningBalance)}</td>
     <td style="color:var(--txt3);font-size:11px;text-align:left;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.notes)||'—'}</td>
     <td style="text-align:center">
-      <button class="btn btn-sm btn-danger" onclick="deleteCashEntry('${c.id}')">✕</button>
+      ${c.type === 'dividend' ? `<button class="btn btn-sm" title="Edit dividend" onclick="openEditDividendModal('${c.id}')">✎</button> ` : ''}<button class="btn btn-sm btn-danger" onclick="deleteCashEntry('${c.id}')">✕</button>
     </td>
   </tr>`;
   }).join('') + showAllRowHtml(newestFirst.length, showAll, 'showAllCash', 7);
@@ -7330,6 +7375,72 @@ async function addCashEntry(data) {
   } catch(e) {
     toast('Network error — could not add cash entry', 'error');
     return false;
+  }
+}
+
+let editDividendId = null;
+
+function openEditDividendModal(id) {
+  id = Number(id);
+  const e = state.cash.entries.find(c => c.id === id && c.type === 'dividend');
+  if (!e) return;
+  editDividendId = id;
+  document.getElementById('edSymbol').value = e.symbol || '';
+  document.getElementById('edDate').value = e.date;
+  const gross = e.grossAmount != null ? parseFloat(e.grossAmount) : e.amount;
+  document.getElementById('edGross').value = gross;
+  document.getElementById('edRate').value = e.taxRatePct != null ? parseFloat(e.taxRatePct) : 0;
+  document.getElementById('edNotes').value = e.notes || '';
+  updateEditDividendPreview();
+  document.getElementById('editDividendBackdrop').classList.add('open');
+}
+
+function closeEditDividendModal() {
+  document.getElementById('editDividendBackdrop').classList.remove('open');
+  editDividendId = null;
+}
+
+// Preview only - the server recomputes the whole-rupee net (tax rounded first, net = gross - tax).
+function updateEditDividendPreview() {
+  const gross = parseFloat(document.getElementById('edGross').value) || 0;
+  const rate = parseFloat(document.getElementById('edRate').value) || 0;
+  const tax = Math.round(gross * rate / 100);
+  document.getElementById('edNetPreview').textContent = `PKR ${fPKR(Math.round(gross - tax))}`;
+  document.getElementById('edNetNote').textContent = ` (tax ${fPKR(tax)})`;
+}
+
+async function submitEditDividend() {
+  const id = editDividendId;
+  if (!id) return;
+  const body = {
+    symbol: document.getElementById('edSymbol').value.trim().toUpperCase(),
+    date: document.getElementById('edDate').value,
+    grossAmount: parseFloat(document.getElementById('edGross').value),
+    taxRatePct: parseFloat(document.getElementById('edRate').value) || 0,
+    notes: document.getElementById('edNotes').value
+  };
+  if (!body.symbol || !body.date || !(body.grossAmount > 0)) {
+    toast('Symbol, date and a positive gross amount are required', 'error');
+    return;
+  }
+  try {
+    const res = await fetch(`/api/cash/${id}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      toast(err.error || 'Could not update dividend', 'error');
+      return;
+    }
+    await reloadCash();
+    closeEditDividendModal();
+    renderAll();
+    toast('Dividend updated', 'success');
+  } catch(e) {
+    toast('Network error \u2014 could not update dividend', 'error');
   }
 }
 

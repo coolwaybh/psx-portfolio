@@ -845,6 +845,48 @@ cash.MapPost("/", async (CashCreateRequest req, ClaimsPrincipal principal, PsxDb
     return Results.Created($"/api/cash/{entry.Id}", CashDto.From(entry));
 });
 
+// Edit a dividend in place (symbol / gross / tax rate / date / notes). Only dividends: other cash rows are
+// money movements, or are owned by a trade (use the trade's own edit), so they stay delete-and-re-add.
+// The net amount is recomputed here from Gross and the rate exactly as on create (never trusted from the client),
+// and the offsetting "Dividend offset" withdrawal of a dividend paid straight to the bank is updated with it so
+// free cash stays unchanged. A dividend credited to cash changes the balance, so that case is checked to not
+// make the running balance worse (same rule as delete).
+cash.MapPut("/{id:int}", async (int id, CashDividendUpdateRequest req, ClaimsPrincipal principal, PsxDbContext db) =>
+{
+    var userId = principal.GetUserId();
+    var entry = await db.CashEntries.FirstOrDefaultAsync(c => c.Id == id);
+    if (entry is null || entry.UserId != userId) return Results.NotFound();
+    if (entry.Type != CashType.Dividend)
+        return Results.BadRequest(new { error = "Only dividend entries can be edited here." });
+
+    if (!TryBuildCashEntry(new CashCreateRequest("dividend", req.Date, req.Notes, null, req.Symbol, true, req.GrossAmount, req.TaxRatePct),
+            userId, out var built, out var error))
+        return Results.BadRequest(new { error });
+
+    var pair = await db.CashEntries.FirstOrDefaultAsync(c => c.LinkedEntryId == entry.Id && c.UserId == userId);
+    if (pair is null)
+    {
+        var existing = await db.CashEntries.Where(c => c.UserId == userId).ToListAsync();
+        if (!CashCalculator.CanReplaceWithoutWorsening(existing, entry.Id, built.Amount, built.EntryDate))
+            return Results.BadRequest(new { error = "Cannot change this dividend - it would cause a negative cash balance on a later withdrawal." });
+    }
+
+    entry.Symbol = built.Symbol;
+    entry.GrossAmount = built.GrossAmount;
+    entry.TaxRatePct = built.TaxRatePct;
+    entry.Amount = built.Amount;
+    entry.EntryDate = built.EntryDate;
+    entry.Notes = built.Notes;
+    if (pair is not null)
+    {
+        pair.Amount = built.Amount;
+        pair.EntryDate = built.EntryDate;
+        pair.Notes = $"Dividend offset \u2014 {built.Symbol}";
+    }
+    await db.SaveChangesAsync();
+    return Results.Ok(CashDto.From(entry));
+});
+
 cash.MapDelete("/{id:int}", async (int id, ClaimsPrincipal principal, PsxDbContext db) =>
 {
     var userId = principal.GetUserId();
@@ -1642,6 +1684,7 @@ record LedgerDto(int Id, string Type, string Symbol, string Sector, decimal Shar
         e.TxDate.ToString("yyyy-MM-dd"), e.Notes, e.SplitRatioTo, e.SplitRatioFrom, e.NccplCharge
     );
 }
+record CashDividendUpdateRequest(string Date, string? Notes, string Symbol, decimal GrossAmount, decimal TaxRatePct);
 record CashCreateRequest(string Type, string Date, string? Notes, decimal? Amount = null, string? Symbol = null, bool CreditToCash = true, decimal? GrossAmount = null, decimal? TaxRatePct = null, decimal? CdcHoldAmount = null);
 record HistoricalPriceRequest(string Date, List<string>? Symbols);
 record PriceHistoryRequest(List<string>? Symbols);

@@ -21,6 +21,24 @@ public static class CashCalculator
     //
     // The old rule ("balance never negative after removal") blocked EVERY delete as soon as the history had one
     // pre-existing negative point, which made even a harmless dividend + offset pair impossible to remove.
+    // Same idea for changing one entry's amount/date: the lowest running balance may not drop below what it
+    // already was (or below zero, if it never went negative).
+    public static bool CanReplaceWithoutWorsening(IEnumerable<CashEntry> entries, int id, decimal newAmount, DateOnly newDate)
+    {
+        decimal Min(bool replace)
+        {
+            var seq = entries.Select(e => replace && e.Id == id
+                    ? (Date: newDate, Created: e.CreatedAt, Delta: newAmount)
+                    : (Date: e.EntryDate, Created: e.CreatedAt, Delta: e.Type == CashType.Withdrawal ? -e.Amount : e.Amount))
+                .OrderBy(x => x.Date).ThenBy(x => x.Created);
+            decimal run = 0, min = 0;
+            foreach (var x in seq) { run += x.Delta; if (run < min) min = run; }
+            return min;
+        }
+        // The edited entry is a Dividend, which always adds to the balance.
+        return Min(true) >= Min(false) - 0.000000001m;
+    }
+
     public static bool CanRemoveWithoutNegativeBalance(IEnumerable<CashEntry> entries, IEnumerable<int> excludeIds)
     {
         var excluded = excludeIds as ICollection<int> ?? excludeIds.ToList();
