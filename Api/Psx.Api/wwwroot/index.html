@@ -6832,11 +6832,15 @@ function renderAnalystSummary() {
     });
 
   // computeTechnicalSignal() needs at least ~20 days of price history for a symbol
-  // before it can compute anything - a held symbol missing here is usually just waiting
+  // before it can compute anything. A held symbol missing here is either still waiting
   // on its background price-history fetch (loadPriceHistory, triggered from the
-  // Cumulative P&L chart render) to land, not a permanent gap. List these explicitly so
-  // it reads as "still loading" rather than looking like a stuck/broken row.
+  // Cumulative P&L chart render) to land, or that fetch has completed with too few
+  // days (a newly listed symbol, or a gap in the price source). The two are told apart
+  // by whether state.priceHistory has an entry for the symbol yet, so the panel can say
+  // "loading" only while something is actually still on its way.
   const uncovered = activeSymbols.filter(sym => !computeTechnicalSignal(sym)).sort();
+  const stillLoading = uncovered.filter(sym => !(sym in state.priceHistory));
+  const tooShort = uncovered.filter(sym => sym in state.priceHistory);
 
   // Tally counts
   const counts = { BUY: 0, HOLD: 0, SELL: 0 };
@@ -6868,10 +6872,16 @@ function renderAnalystSummary() {
           </div>
         </div>`).join('')}
     </div>
-    ${uncovered.length ? `
+    ${stillLoading.length ? `
     <div style="margin-top:10px;padding:8px 10px;background:var(--elevated);border-radius:var(--r);border-left:2px solid var(--border2)">
       <div style="font-size:10px;color:var(--txt3);line-height:1.4">
-        Loading price history for: <span style="font-family:var(--mono);color:var(--txt2)">${uncovered.map(escapeHtml).join(', ')}</span> — technical signal appears once enough data arrives.
+        Loading price history for: <span style="font-family:var(--mono);color:var(--txt2)">${stillLoading.map(escapeHtml).join(', ')}</span> — technical signal appears once enough data arrives.
+      </div>
+    </div>` : ''}
+    ${tooShort.length ? `
+    <div style="margin-top:10px;padding:8px 10px;background:var(--elevated);border-radius:var(--r);border-left:2px solid var(--border2)">
+      <div style="font-size:10px;color:var(--txt3);line-height:1.4">
+        Not enough price history yet for: <span style="font-family:var(--mono);color:var(--txt2)">${tooShort.map(escapeHtml).join(', ')}</span> — a technical signal needs about 20 trading days of closing prices. It appears once more days are cached (refresh the page to re-check).
       </div>
     </div>` : ''}
     <div style="font-size:10px;color:var(--txt3);margin-top:10px;line-height:1.4">

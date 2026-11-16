@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net.Http.Json;
+using System.Text.RegularExpressions;
 using Microsoft.EntityFrameworkCore;
 using Psx.Api.Data;
 using Psx.Api.Entities;
@@ -12,8 +15,33 @@ record PsxEodResponse(int Status, string? Message, List<List<decimal>>? Data);
 // an official API - calls are made server-side (not from the browser) both because the
 // page's CSP would otherwise block them, and so the resulting EodPrice cache benefits
 // every user, not just whoever happened to trigger the first fetch for a symbol.
+//
+// Since late September 2026 that endpoint answers 404 to every plain request: PSX's
+// page script now attaches a per-page-load token to its data calls, and the endpoint
+// rejects calls without one. We don't replicate that token (it's PSX's access control),
+// so the cache silently froze at 2026-09-23 and symbols first traded after that date
+// never got any history at all. The fallback below fills the gap from
+// stockanalysis.com's server-rendered PSX history table (about the last 50 trading
+// days per symbol) - enough for the technical signal's 50-day average and 90-day
+// momentum, and it keeps older symbols' cached series current. PSX is still tried
+// first so this reverts to the primary source by itself if that ever works again.
 public class PsxHistoricalPriceService(HttpClient http, PsxDbContext db)
 {
+    // One fallback fetch per symbol per hour at most: GetPriceAsOf re-fetches whenever
+    // the cache is older than the asked-for date, which on a weekend/holiday is every
+    // call, and a third-party page shouldn't be hit on each of them.
+    static readonly ConcurrentDictionary<string, DateTime> FallbackAttemptedUtc = new();
+    static readonly TimeSpan FallbackCooldown = TimeSpan.FromHours(1);
+
+    // One <tr> of the stockanalysis.com history table: first cell is the date
+    // ("Nov 16, 2026"), then Open, High, Low, Close, Adj. Close, Change, Volume. The page
+    // is Svelte-rendered and litters rows with HTML comments, so cells are matched
+    // individually rather than by a fixed layout.
+    static readonly Regex HistoryRowRegex = new(
+        @"<tr[^>]*>(.*?)</tr>", RegexOptions.Compiled | RegexOptions.Singleline);
+    static readonly Regex HistoryCellRegex = new(
+        @"<td[^>]*>(.*?)</td>", RegexOptions.Compiled | RegexOptions.Singleline);
+    static readonly Regex TagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
     // Returns the closing price for `symbol` on the nearest trading day on or before
     // `targetDate`, along with that actual date (which may differ from targetDate on a
     // weekend/holiday/thinly-traded day). Returns (null, null) if nothing is cached and
@@ -57,11 +85,62 @@ public class PsxHistoricalPriceService(HttpClient http, PsxDbContext db)
         }
         catch (Exception)
         {
-            // PSX unreachable, timed out, or returned something we couldn't parse - fall
-            // back to whatever's cached (even if stale) rather than nothing at all.
+            // PSX unreachable, timed out, 404 (see the class comment) or unparseable -
+            // try the fallback source, then whatever's cached (even if stale) rather
+            // than nothing at all.
+            var rows = await TryFetchFallbackHistory(symbol);
+            if (rows is { Count: > 0 })
+            {
+                await UpsertRows(symbol, rows);
+                var match = rows.Where(r => r.Date <= targetDate).OrderByDescending(r => r.Date).FirstOrDefault();
+                if (match.Date != default) return (match.Close, match.Date);
+            }
             var cached = await FindCached(symbol, targetDate);
             return cached is not null ? (cached.Close, cached.Date) : (null, null);
         }
+    }
+
+    // Fetches the symbol's recent history from stockanalysis.com, or returns null when
+    // the hourly cooldown hasn't elapsed, the page can't be fetched, or nothing parses.
+    async Task<List<(DateOnly Date, decimal Close)>?> TryFetchFallbackHistory(string symbol)
+    {
+        var now = DateTime.UtcNow;
+        if (FallbackAttemptedUtc.TryGetValue(symbol, out var last) && now - last < FallbackCooldown)
+            return null;
+        FallbackAttemptedUtc[symbol] = now;
+        try
+        {
+            // Absolute URL on purpose: it overrides this client's dps.psx.com.pk BaseAddress.
+            var html = await http.GetStringAsync(
+                $"https://stockanalysis.com/quote/psx/{Uri.EscapeDataString(symbol)}/history/");
+            var rows = ParseStockAnalysisHistory(html);
+            return rows.Count > 0 ? rows : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    // Parses the history table out of a stockanalysis.com quote-history page into
+    // (date, close) rows. Rows whose first cell isn't a "MMM d, yyyy" date (the header
+    // row, anything unexpected) are skipped, as are rows without a parseable close.
+    public static List<(DateOnly Date, decimal Close)> ParseStockAnalysisHistory(string html)
+    {
+        var result = new List<(DateOnly, decimal)>();
+        foreach (Match row in HistoryRowRegex.Matches(html))
+        {
+            var cells = HistoryCellRegex.Matches(row.Groups[1].Value)
+                .Select(m => TagRegex.Replace(m.Groups[1].Value, "").Trim())
+                .ToList();
+            if (cells.Count < 5) continue;
+            if (!DateOnly.TryParseExact(cells[0], "MMM d, yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                continue;
+            if (!decimal.TryParse(cells[4], NumberStyles.Number, CultureInfo.InvariantCulture, out var close) || close <= 0)
+                continue;
+            result.Add((date, close));
+        }
+        return result;
     }
 
     // Returns the full cached EOD series for `symbol`, ascending by date - used by the
