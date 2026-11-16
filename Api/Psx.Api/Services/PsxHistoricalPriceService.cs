@@ -111,8 +111,15 @@ public class PsxHistoricalPriceService(HttpClient http, PsxDbContext db)
         try
         {
             // Absolute URL on purpose: it overrides this client's dps.psx.com.pk BaseAddress.
-            var html = await http.GetStringAsync(
+            // stockanalysis.com answers 403 to a request with no User-Agent, which is what
+            // HttpClient sends by default - so identify ourselves.
+            using var req = new HttpRequestMessage(HttpMethod.Get,
                 $"https://stockanalysis.com/quote/psx/{Uri.EscapeDataString(symbol)}/history/");
+            req.Headers.UserAgent.ParseAdd("PsxPortfolio/1.0 (personal portfolio tracker)");
+            req.Headers.Accept.ParseAdd("text/html");
+            using var res = await http.SendAsync(req);
+            res.EnsureSuccessStatusCode();
+            var html = await res.Content.ReadAsStringAsync();
             var rows = ParseStockAnalysisHistory(html);
             return rows.Count > 0 ? rows : null;
         }
