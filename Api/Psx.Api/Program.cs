@@ -1234,19 +1234,25 @@ funds.MapDelete("/", async (ClaimsPrincipal principal, PsxDbContext db) =>
 
 // Parses a portfolio/pension/transaction statement PDF into candidates for the user to
 // review one-by-one - this endpoint never saves anything itself, same contract as
-// POST /api/ledger/import/pdf. Four statement formats are recognized (see
+// POST /api/ledger/import/pdf. Four hardcoded-format parsers are tried in turn first (see
 // FundStatementParser, FundCostStatementParser, FaysalPensionStatementParser, and
-// UblTransactionStatementParser) - tried in turn, first one to return any candidates
-// wins, since a PDF can only match one format's anchor text. For the three
-// snapshot-style parsers, the frontend posts each confirmed candidate as a normal Buy
-// (0% load - see setFundOpeningModeUI), creating the fund first if it doesn't exist yet,
-// and - when the candidate carries a MarketPrice (the Investment Cost format only) -
-// also pushes a NAV update so unrealized gain/loss is correct immediately.
-// UblTransactionStatementParser's candidates instead carry a real TxType/TxDate and are
-// posted as an actual dated transaction (buy/sell/dividend) - see
-// ParsedFundHoldingCandidate's own doc comment. The uploaded file is never persisted to
-// disk.
-funds.MapPost("/import/pdf", async (IFormFile file) =>
+// UblTransactionStatementParser) - first one to return any candidates wins, since a PDF
+// can only match one format's anchor text. For the three snapshot-style parsers, the
+// frontend posts each confirmed candidate as a normal Buy (0% load - see
+// setFundOpeningModeUI), creating the fund first if it doesn't exist yet, and - when the
+// candidate carries a MarketPrice (the Investment Cost format only) - also pushes a NAV
+// update so unrealized gain/loss is correct immediately. UblTransactionStatementParser's
+// candidates instead carry a real TxType/TxDate and are posted as an actual dated
+// transaction (buy/sell/dividend) - see ParsedFundHoldingCandidate's own doc comment.
+//
+// If all four return nothing, AiFundStatementParser (see its own doc comment) is tried as
+// a last resort - it reads the raw PDF via Claude instead of a hardcoded regex, so it
+// survives a format change or an AMC nobody's written a parser for, at the cost of being
+// non-deterministic; every one of its candidates carries a visible "please verify"
+// warning. Skipped silently (falls through to "couldn't recognize this PDF") if Ai:ApiKey
+// isn't configured, rather than failing the request. The uploaded file is never persisted
+// to disk.
+funds.MapPost("/import/pdf", async (IFormFile file, IConfiguration config) =>
 {
     const long MaxFileSizeBytes = 5 * 1024 * 1024;
     if (file.Length > MaxFileSizeBytes)
@@ -1277,6 +1283,11 @@ funds.MapPost("/import/pdf", async (IFormFile file) =>
             buffer.Position = 0;
             var txResult = UblTransactionStatementParser.Parse(buffer);
             if (txResult.Candidates.Count > 0) result = txResult;
+        }
+        if (result.Candidates.Count == 0 && !string.IsNullOrWhiteSpace(config["Ai:ApiKey"]))
+        {
+            var aiResult = await AiFundStatementParser.ParseAsync(buffer.ToArray(), config["Ai:ApiKey"]!);
+            if (aiResult.Candidates.Count > 0) result = aiResult;
         }
     }
     catch (Exception ex)
